@@ -438,6 +438,31 @@ def test_parse_admin_email_cancel_game_includes_games_field(mocker):
     assert result["games"] == []
 
 
+@pytest.mark.unit
+def test_parse_admin_email_cancel_game_returns_reason(mocker):
+    _make_admin_bedrock_response(mocker, {
+        "intent": "CANCEL_GAME",
+        "game_date": "2026-07-07",
+        "reason": "the gym is closed for maintenance",
+    })
+
+    result = parse_admin_email("Cancel July 7, the gym is closed for maintenance", "admin@example.com")
+
+    assert result["reason"] == "the gym is closed for maintenance"
+
+
+@pytest.mark.unit
+def test_parse_admin_email_reason_defaults_to_none(mocker):
+    _make_admin_bedrock_response(mocker, {
+        "intent": "CANCEL_GAME",
+        "game_date": "2026-07-07",
+    })
+
+    result = parse_admin_email("Cancel the game on July 7", "admin@example.com")
+
+    assert result["reason"] is None
+
+
 def _make_raw_admin_bedrock_response(mocker, raw_text: str):
     """Mock a Bedrock admin response whose text is an arbitrary raw string."""
     mock_response = {

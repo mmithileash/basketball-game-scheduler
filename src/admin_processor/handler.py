@@ -347,22 +347,27 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             update_game_status(game_date, "CANCELLED")
             _stop_game_sfn_execution(game_date)
             roster = get_roster(game_date)
+            reason = (parsed.get("reason") or "").strip() or None
 
             notified: set[str] = set()
             for status_key in ("YES", "MAYBE"):
                 for player_email in roster.get(status_key, {}).get("players", {}).keys():
-                    send_admin_cancelled_broadcast(player_email, game_date, include_unsubscribe=True)
+                    send_admin_cancelled_broadcast(
+                        player_email, game_date, include_unsubscribe=True, reason=reason
+                    )
                     notified.add(player_email)
                 for guest in roster.get(status_key, {}).get("guests", []):
                     if guest.get("sk") == "guest#active":
-                        send_admin_cancelled_broadcast(guest["pk"], game_date)
+                        send_admin_cancelled_broadcast(guest["pk"], game_date, reason=reason)
                         notified.add(guest["pk"])
 
+            reason_note = f"\n\nReason given to players: {reason}" if reason else ""
             send_email(
                 sender_email,
                 f"Re: {subject}",
                 f"Done. The game on {game_date} has been cancelled. "
-                f"Notified {len(notified)} player(s) and guest(s) who had responded YES or MAYBE.",
+                f"Notified {len(notified)} player(s) and guest(s) who had responded YES or MAYBE."
+                f"{reason_note}",
             )
             logger.info(f"Cancelled open game {game_date}, notified {len(notified)} players/guests")
 
