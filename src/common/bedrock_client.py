@@ -73,7 +73,7 @@ def parse_player_email(
     """Use Bedrock Claude to parse a player's email reply into a structured intent.
 
     Returns: {
-        "intent": str,  # JOIN, DECLINE, MAYBE, BRING_GUESTS, UPDATE_GUESTS, QUERY_ROSTER, QUERY_PLAYER, GUEST_CONFIRM, GUEST_DECLINE
+        "intent": str,  # JOIN, DECLINE, MAYBE, BRING_GUESTS, UPDATE_GUESTS, QUERY_ROSTER, QUERY_PLAYER, GUEST_CONFIRM, GUEST_DECLINE, UNCLEAR, MULTIPLE
         "guests": list[{name, contact_email}],
         "confirmed_guest_names": list[str],
         "query_target": str | None,
@@ -103,7 +103,15 @@ def parse_player_email(
         "guests are still attending (e.g., 'John is still coming')\n"
         "- GUEST_DECLINE: Player previously declined and their guests are also not coming\n"
         "- UNCLEAR: The message cannot be confidently classified as any of the above. "
-        "Use this rather than guessing when the player's intent is genuinely ambiguous.\n\n"
+        "Use this rather than guessing when the player's intent is genuinely ambiguous.\n"
+        "- MULTIPLE: The message asks for more than one of the above at once, including "
+        "an action plus a question (e.g., 'I'm in, who else is coming?', "
+        "'Count me out and tell me if Sam is playing'). BRING_GUESTS, UPDATE_GUESTS, "
+        "GUEST_CONFIRM, and GUEST_DECLINE each count as a single intent even though they "
+        "combine an RSVP with guest details (e.g., 'I'm in, bringing John' is BRING_GUESTS, "
+        "not MULTIPLE). Only requests that match one of the intents above count; ignore "
+        "greetings, small talk, and side questions that aren't listed intents "
+        "(e.g., 'Yes! Same court as usual?' is JOIN).\n\n"
         "Respond with ONLY a JSON object (no markdown, no explanation):\n"
         '{{\n'
         '  "intent": "...",\n'

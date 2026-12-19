@@ -342,6 +342,8 @@ def _handle_guest_email(
     reply_draft = parsed.get("reply_draft", "Thanks for your message!")
     logger.info("Guest intent for %s: %s", sender_email, intent)
 
+    if intent == "MULTIPLE":
+        return _handle_multiple_intent_player_email(sender_email, subject, game_date)
     if intent == "DECLINE":
         guest_obj = remove_guest_from_status(game_date, "YES", sender_email)
         if guest_obj:
@@ -385,6 +387,24 @@ def _handle_unclear_player_email(
     return {"statusCode": 200, "body": {"sender": sender_email, "intent": "UNCLEAR", "gameDate": game_date}}
 
 
+def _handle_multiple_intent_player_email(
+    sender_email: str, subject: str, game_date: str
+) -> dict[str, Any]:
+    """Handle a message that asks for more than one thing at once.
+
+    The roster is left untouched and the player is asked to send one request
+    per email. Unlike UNCLEAR, admins aren't notified: the player knows exactly
+    what to do next.
+    """
+    reply = (
+        "Thanks for your reply! It looks like your email asked for more than one "
+        "thing, so I haven't made any changes. Please send one request per email "
+        "— e.g. \"I'm in\" in one email and \"Who's playing?\" in another — and "
+        "I'll take care of each."
+    )
+    return _send_reply(sender_email, subject, reply, "MULTIPLE", game_date)
+
+
 def _handle_player_email(
     sender_email: str, subject: str, body: str, game_date: str, roster: dict[str, Any]
 ) -> dict[str, Any]:
@@ -397,6 +417,8 @@ def _handle_player_email(
 
     if intent == "UNCLEAR":
         return _handle_unclear_player_email(sender_email, subject, body, game_date)
+    if intent == "MULTIPLE":
+        return _handle_multiple_intent_player_email(sender_email, subject, game_date)
 
     _apply_player_intent(game_date, sender_email, intent, parsed, old_status)
 
