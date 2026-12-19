@@ -242,6 +242,25 @@ def test_send_no_game_announcement_no_name(mocker):
 
 
 @pytest.mark.unit
+def test_send_admin_cancelled_broadcast_includes_reason(mocker):
+    mock_send = mocker.patch("common.email_service.send_email")
+
+    send_admin_cancelled_broadcast("alice@example.com", "2026-04-11", reason="the gym is closed")
+
+    body = mock_send.call_args[0][2]
+    assert "Reason: the gym is closed" in body
+
+
+@pytest.mark.unit
+def test_send_admin_cancelled_broadcast_without_reason_has_no_reason_line(mocker):
+    mock_send = mocker.patch("common.email_service.send_email")
+
+    send_admin_cancelled_broadcast("alice@example.com", "2026-04-11")
+
+    assert "Reason" not in mock_send.call_args[0][2]
+
+
+@pytest.mark.unit
 @mock_aws
 def test_send_admin_cancelled_broadcast(mocker):
     mock_send = mocker.patch("common.email_service.send_email")

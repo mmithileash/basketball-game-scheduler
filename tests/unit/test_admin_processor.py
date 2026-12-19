@@ -94,10 +94,65 @@ def test_cancel_game_open_updates_status_and_broadcasts(mocker):
     assert result["statusCode"] == 200
     mock_update.assert_called_once_with("2026-04-11", "CANCELLED")
     assert mock_send.call_count == 3
-    mock_send.assert_any_call("alice@example.com", "2026-04-11", include_unsubscribe=True)
-    mock_send.assert_any_call("bob@example.com", "2026-04-11", include_unsubscribe=True)
-    mock_send.assert_any_call("charlie@example.com", "2026-04-11", include_unsubscribe=True)
+    mock_send.assert_any_call("alice@example.com", "2026-04-11", include_unsubscribe=True, reason=None)
+    mock_send.assert_any_call("bob@example.com", "2026-04-11", include_unsubscribe=True, reason=None)
+    mock_send.assert_any_call("charlie@example.com", "2026-04-11", include_unsubscribe=True, reason=None)
     mock_send_email.assert_called_once()
+
+
+def _setup_open_cancel_with_guest(mocker, reason):
+    mocker.patch("admin_processor.handler.is_admin", return_value=True)
+    mocker.patch("admin_processor.handler.parse_admin_email", return_value={
+        "intent": "CANCEL_GAME",
+        "game_date": "2026-04-19",
+        "reason": reason,
+        "email": None,
+        "name": None,
+        "is_admin": None,
+        "games": [],
+    })
+    mocker.patch("admin_processor.handler.get_game_status", return_value={"status": "OPEN"})
+    mocker.patch("admin_processor.handler.update_game_status")
+    mocker.patch("admin_processor.handler._stop_game_sfn_execution")
+    mocker.patch("admin_processor.handler.get_roster", return_value={
+        "YES": {
+            "players": {"alice@example.com": {"name": "Alice"}},
+            "guests": [
+                {"pk": "john@example.com", "sk": "guest#active", "name": "John",
+                 "sponsorEmail": "alice@example.com", "sponsorName": "Alice"},
+            ],
+        },
+        "MAYBE": {"players": {}, "guests": []},
+    })
+    mock_broadcast = mocker.patch("admin_processor.handler.send_admin_cancelled_broadcast")
+    mock_send_email = mocker.patch("admin_processor.handler.send_email")
+    _patch_s3(mocker, "admin@example.com", "Cancel", "Cancel 2026-04-19, the gym is closed")
+    return mock_broadcast, mock_send_email
+
+
+@pytest.mark.unit
+def test_cancel_game_passes_reason_to_players_and_guests(mocker):
+    mock_broadcast, mock_send_email = _setup_open_cancel_with_guest(mocker, "the gym is closed")
+
+    handler(_make_s3_event("test-email-bucket", "admin/x"), None)
+
+    mock_broadcast.assert_any_call(
+        "alice@example.com", "2026-04-19", include_unsubscribe=True, reason="the gym is closed"
+    )
+    mock_broadcast.assert_any_call("john@example.com", "2026-04-19", reason="the gym is closed")
+    admin_reply = mock_send_email.call_args[0][2]
+    assert "the gym is closed" in admin_reply
+
+
+@pytest.mark.unit
+def test_cancel_game_blank_reason_is_treated_as_none(mocker):
+    mock_broadcast, mock_send_email = _setup_open_cancel_with_guest(mocker, "   ")
+
+    handler(_make_s3_event("test-email-bucket", "admin/x"), None)
+
+    for call in mock_broadcast.call_args_list:
+        assert call.kwargs["reason"] is None
+    assert "Reason" not in mock_send_email.call_args[0][2]
 
 
 @pytest.mark.unit

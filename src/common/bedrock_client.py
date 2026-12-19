@@ -205,6 +205,7 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         "game_date": str | None,   # YYYY-MM-DD, for CANCEL_GAME / CONFIRM_GAME_SLOT
         "start_time": str | None,  # display time, for CONFIRM_GAME_SLOT
         "duration_hours": int | None,  # for CONFIRM_GAME_SLOT
+        "reason": str | None,      # admin's stated cancellation reason, for CANCEL_GAME
         "email": str | None,       # Target player email, for player management commands
         "name": str | None,        # Player name, for ADD_PLAYER / ADD_ADMIN
         "is_admin": bool | None,   # True for ADD_ADMIN
@@ -245,6 +246,7 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         '  "game_date": "YYYY-MM-DD or null",\n'
         '  "start_time": "display time e.g. 6:00 PM, or null",\n'
         '  "duration_hours": "integer or null",\n'
+        '  "reason": "cancellation reason or null",\n'
         '  "email": "player email or null",\n'
         '  "name": "player name or null",\n'
         '  "is_admin": true/false/null,\n'
@@ -265,7 +267,10 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         "rather than a per-hour rate, set costPerHour to null. Do NOT invent a cost.\n"
         "For NO_GAMES_THIS_WEEK: set games to [].\n"
         "For CANCEL_GAME: set game_date to the date being cancelled (YYYY-MM-DD). "
-        "If you truly cannot determine the date, set game_date to null.\n"
+        "If you truly cannot determine the date, set game_date to null. "
+        "If the admin gave a reason for cancelling, set 'reason' to a short, player-facing "
+        "phrasing of it (e.g. 'the gym is closed for maintenance'), keeping their meaning; "
+        "otherwise null. Do NOT invent a reason. For every other intent, set reason to null.\n"
         "For CONFIRM_GAME_SLOT: set game_date to the game's date (YYYY-MM-DD), 'start_time' "
         "to a display-ready time string (e.g. '6:00 PM') and 'duration_hours' to the integer "
         "number of hours. Report ONLY what the admin said; set any of them to null if not "
@@ -315,6 +320,7 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
             "game_date": result.get("game_date"),
             "start_time": result.get("start_time"),
             "duration_hours": result.get("duration_hours"),
+            "reason": result.get("reason"),
             "email": result.get("email"),
             "name": result.get("name"),
             "is_admin": result.get("is_admin"),
@@ -328,6 +334,7 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
             "game_date": None,
             "start_time": None,
             "duration_hours": None,
+            "reason": None,
             "email": None,
             "name": None,
             "is_admin": None,
@@ -340,6 +347,7 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
             "game_date": None,
             "start_time": None,
             "duration_hours": None,
+            "reason": None,
             "email": None,
             "name": None,
             "is_admin": None,

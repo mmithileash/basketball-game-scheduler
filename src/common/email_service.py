@@ -592,12 +592,19 @@ def send_rate_limit_notice(player_email: str) -> None:
     send_email(player_email, subject, body)
 
 
-def send_admin_cancelled_broadcast(player_email: str, game_date: str, include_unsubscribe: bool = False) -> None:
+def send_admin_cancelled_broadcast(
+    player_email: str,
+    game_date: str,
+    include_unsubscribe: bool = False,
+    reason: str | None = None,
+) -> None:
     """Notify a player that an already-announced game has been cancelled by admin."""
     subject = f"Cancelled: Basketball Game - {game_date}"
+    reason_line = f"Reason: {reason}\n\n" if reason else ""
     body = (
         f"Hi,\n\n"
         f"The basketball game scheduled for {game_date} has been cancelled by the organiser.\n\n"
+        f"{reason_line}"
         f"See you next week!\n"
     )
     if include_unsubscribe:
