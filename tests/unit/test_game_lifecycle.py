@@ -526,8 +526,8 @@ def test_confirm_or_cancel_returns_finalize_at_from_confirmed_slot(mocker):
 
 
 @pytest.mark.unit
-def test_confirm_or_cancel_normal_game_confirms_only_yes_players(mocker):
-    """Without the admin flag, NO and MAYBE players still get no confirmation."""
+def test_confirm_or_cancel_normal_game_confirms_to_all_respondents(mocker):
+    """A normal confirmed game also tells NO and MAYBE players, with an invite line."""
     mocker.patch(
         "game_lifecycle.confirm_or_cancel_task.get_game_status",
         return_value={"status": "OPEN", "policy": {**_ADMIN_SLOT_POLICY, "minPlayers": 1}},
@@ -541,7 +541,8 @@ def test_confirm_or_cancel_normal_game_confirms_only_yes_players(mocker):
 
     confirm_or_cancel_handler({"game_date": "2026-07-07"}, None)
 
-    assert [c.args[0] for c in mock_confirm.call_args_list] == ["yes@e.com"]
+    sent = {c.args[0]: c.kwargs.get("respondent_status") for c in mock_confirm.call_args_list}
+    assert sent == {"yes@e.com": None, "no@e.com": "NO", "maybe@e.com": "MAYBE"}
 
 
 @pytest.mark.unit
