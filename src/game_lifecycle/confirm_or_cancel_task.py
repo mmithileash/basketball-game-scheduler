@@ -44,7 +44,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     hourly_rate = game.get("hourlyRate")
     min_players = int(policy["minPlayers"])
     # An admin-confirmed slot is the admin's commitment: it goes ahead whatever
-    # the turnout, and everyone who responded (not just YES) hears it's on.
+    # the turnout.
     admin_confirmed = bool(game.get("adminConfirmed"))
     roster = get_roster(game_date)
     confirmed_count = _count_confirmed(roster)
@@ -79,10 +79,8 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     duration_hours = tier["durationHours"]
     freeze_game_schedule(game_date, start_time, duration_hours)
 
-    # YES players always get the confirmation; an admin-confirmed game also tells
-    # NO and MAYBE respondents (with an invite line) that it's going ahead.
-    statuses = ["YES", "NO", "MAYBE"] if admin_confirmed else ["YES"]
-    for status in statuses:
+    # Everyone who responded hears it's on; NO and MAYBE get an invite line.
+    for status in ["YES", "NO", "MAYBE"]:
         for player_email in roster.get(status, {}).get("players", {}):
             try:
                 send_final_confirmation_with_duration(

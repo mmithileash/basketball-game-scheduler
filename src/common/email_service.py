@@ -540,9 +540,8 @@ def send_final_confirmation_with_duration(
     (e.g. '€90 total (2 hours × €45/hr, 12 confirmed players)'); a €0 game reads
     'Free'. The rate falls back to the configured default when none is supplied.
 
-    `respondent_status` is set ("NO"/"MAYBE") only for an admin-confirmed game's
-    non-YES respondents, adding a line inviting them to join; YES recipients
-    get the email unchanged.
+    `respondent_status` is set ("NO"/"MAYBE") for non-YES respondents, adding a
+    line inviting them to join; YES recipients get the email unchanged.
     """
     subject = f"Confirmed: Basketball Game - {game_date} [Game: {game_date}]"
 
