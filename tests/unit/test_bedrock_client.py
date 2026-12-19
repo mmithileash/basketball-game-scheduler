@@ -455,3 +455,33 @@ def test_parse_player_email_strips_markdown_fences(mocker):
     result = parse_player_email("I'm in!", "player@example.com", {"YES": {}, "NO": {}, "MAYBE": {}})
 
     assert result["intent"] == "JOIN"
+
+
+@pytest.mark.unit
+def test_parse_admin_email_confirm_game_slot_surfaces_start_and_duration(mocker):
+    _make_admin_bedrock_response(mocker, {
+        "intent": "CONFIRM_GAME_SLOT",
+        "game_date": "2026-07-11",
+        "start_time": "6:00 PM",
+        "duration_hours": 2,
+    })
+
+    result = parse_admin_email("Confirm Saturday's game for 2 hours at 6pm", "admin@example.com")
+
+    assert result["intent"] == "CONFIRM_GAME_SLOT"
+    assert result["game_date"] == "2026-07-11"
+    assert result["start_time"] == "6:00 PM"
+    assert result["duration_hours"] == 2
+
+
+@pytest.mark.unit
+def test_parse_admin_email_unmentioned_slot_fields_are_null(mocker):
+    _make_admin_bedrock_response(mocker, {
+        "intent": "CANCEL_GAME",
+        "game_date": "2026-07-07",
+    })
+
+    result = parse_admin_email("Cancel the game on July 7", "admin@example.com")
+
+    assert result["start_time"] is None
+    assert result["duration_hours"] is None

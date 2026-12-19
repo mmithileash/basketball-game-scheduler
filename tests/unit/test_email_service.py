@@ -814,3 +814,37 @@ def test_final_confirmation_omits_player_emails(mocker):
     assert "A player" in body
     assert "alice@example.com" not in body
     assert "bob@example.com" not in body
+
+
+_CONFIRM_ROSTER = {"YES": {"players": {"y@e.com": {"name": "Y"}}, "guests": []}}
+
+
+@pytest.mark.unit
+@mock_aws
+@pytest.mark.parametrize("status, expected", [
+    ("MAYBE", "You replied maybe"),
+    ("NO", "You replied that you can't make it"),
+])
+def test_final_confirmation_invites_non_yes_respondents_to_join(mocker, status, expected):
+    _setup_ses()
+    mock_send = mocker.patch("common.email_service.send_email")
+
+    send_final_confirmation_with_duration(
+        "p@e.com", "2026-04-12", _CONFIRM_ROSTER, "6:00 PM", 2, respondent_status=status
+    )
+
+    body = mock_send.call_args[0][2]
+    assert expected in body
+    assert "I'm in" in body
+
+
+@pytest.mark.unit
+@mock_aws
+def test_final_confirmation_for_yes_player_has_no_invite_line(mocker):
+    _setup_ses()
+    mock_send = mocker.patch("common.email_service.send_email")
+
+    send_final_confirmation_with_duration("p@e.com", "2026-04-12", _CONFIRM_ROSTER, "6:00 PM", 2)
+
+    body = mock_send.call_args[0][2]
+    assert "You replied" not in body

@@ -531,6 +531,7 @@ def send_final_confirmation_with_duration(
     location: dict[str, Any] | None = None,
     hourly_rate: Any | None = None,
     confirmed_count: int = 0,
+    respondent_status: str | None = None,
 ) -> None:
     """Send final game confirmation with the locked-in start time and duration.
 
@@ -538,6 +539,10 @@ def send_final_confirmation_with_duration(
     is shown as a full total with its breakdown and the confirmed player count
     (e.g. '€90 total (2 hours × €45/hr, 12 confirmed players)'); a €0 game reads
     'Free'. The rate falls back to the configured default when none is supplied.
+
+    `respondent_status` is set ("NO"/"MAYBE") only for an admin-confirmed game's
+    non-YES respondents, adding a line inviting them to join; YES recipients
+    get the email unchanged.
     """
     subject = f"Confirmed: Basketball Game - {game_date} [Game: {game_date}]"
 
@@ -551,6 +556,11 @@ def send_final_confirmation_with_duration(
 
     roster_text = "\n".join(lines) if lines else "  (none)"
 
+    invite = {
+        "MAYBE": "You replied maybe. If you can make it, reply \"I'm in\".\n\n",
+        "NO": "You replied that you can't make it. If that's changed, reply \"I'm in\".\n\n",
+    }.get(respondent_status, "")
+
     body = (
         f"Hi,\n\n"
         f"The basketball game is ON for {game_date}!\n\n"
@@ -559,6 +569,7 @@ def send_final_confirmation_with_duration(
         f"Location: {_location_display(location)}\n"
         f"Cost: {_cost_total_display(hourly_rate, duration_hours, confirmed_count)}\n\n"
         f"Confirmed players:\n{roster_text}\n\n"
+        f"{invite}"
         f"See you there!\n"
     )
     send_email(player_email, subject, body + _unsubscribe_footer())

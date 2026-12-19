@@ -79,12 +79,22 @@ def _finalize_at(game_date: str, policy: dict) -> datetime:
     an evening game running past midnight rolls the date correctly. The maximum
     is always at or after the real end regardless of which tier confirms.
     """
-    d = date.fromisoformat(game_date)
-    ends = []
-    for tier in (policy["longGame"], policy["shortGame"]):
-        start_dt = datetime.combine(d, parse_start_time(tier["startTime"]), tzinfo=timezone.utc)
-        ends.append(start_dt + timedelta(hours=int(tier["durationHours"])))
-    return max(ends)
+    return max(
+        game_end(game_date, tier["startTime"], int(tier["durationHours"]))
+        for tier in (policy["longGame"], policy["shortGame"])
+    )
+
+
+def game_end(game_date: str, start_time: str, duration_hours: int) -> datetime:
+    """A slot's end: date + start time + duration, rolling past midnight correctly.
+
+    Used for the creation-time finalize maximum and, at the confirm step, for the
+    confirmed slot's real end that finalize then waits on.
+    """
+    start_dt = datetime.combine(
+        date.fromisoformat(game_date), parse_start_time(start_time), tzinfo=timezone.utc
+    )
+    return start_dt + timedelta(hours=duration_hours)
 
 
 def sfn_timestamps_for_game(game_date: str, policy: dict, now: datetime) -> dict:
@@ -95,7 +105,9 @@ def sfn_timestamps_for_game(game_date: str, policy: dict, now: datetime) -> dict
     spacing for far-out games and a compressed 48h/36h/24h floor for same-week
     games. `confirm_at` is floored down to the top of the hour so the deadline
     shown to players is never later than the real roster freeze. `finalize_at`
-    is the conservative maximum end across both tiers. `now` is supplied (not
+    is the conservative maximum end across both tiers; the state machine now
+    waits on the confirm step's `task_result.finalize_at` instead, but this value
+    is kept for executions started under the previous definition. `now` is supplied (not
     read from the clock) so the guard and the lifecycle share one instant and
     the timing is exhaustively testable.
     """

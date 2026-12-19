@@ -132,9 +132,12 @@ resource "aws_sfn_state_machine" "game_lifecycle" {
         ]
         Default = "Done"
       }
+      # Waits on the confirmed slot's real end, returned by ConfirmOrCancel, not
+      # the creation-time $.finalize_at: an admin-confirmed slot may end later
+      # than the original tiers, and a short-tier game ends earlier.
       WaitForFinalize = {
         Type          = "Wait"
-        TimestampPath = "$.finalize_at"
+        TimestampPath = "$.task_result.finalize_at"
         Next          = "FinalizeGame"
       }
       FinalizeGame = {

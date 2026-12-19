@@ -465,6 +465,85 @@ def test_confirm_or_cancel_go_no_go_uses_policy_minimum_not_config(mocker):
     assert mock_confirm.call_count == 5
 
 
+_ADMIN_SLOT_POLICY = {
+    "minPlayers": 6,
+    "threshold": 10,
+    "longGame": {"startTime": "6:00 PM", "durationHours": 2},
+    "shortGame": {"startTime": "6:00 PM", "durationHours": 2},
+}
+
+
+def _mixed_roster() -> dict:
+    return {
+        "YES": {"players": {"yes@e.com": {"name": "Y"}}, "guests": []},
+        "NO": {"players": {"no@e.com": {"name": "N"}}, "guests": []},
+        "MAYBE": {"players": {"maybe@e.com": {"name": "M"}}, "guests": []},
+    }
+
+
+@pytest.mark.unit
+def test_confirm_or_cancel_admin_confirmed_goes_ahead_below_minimum_and_tells_all_respondents(mocker):
+    """An admin-confirmed game skips minPlayers and confirms to YES, NO and MAYBE players."""
+    mocker.patch(
+        "game_lifecycle.confirm_or_cancel_task.get_game_status",
+        return_value={"status": "OPEN", "policy": _ADMIN_SLOT_POLICY, "adminConfirmed": True},
+    )
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.get_roster", return_value=_mixed_roster())
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.get_pending_players", return_value=[])
+    mock_update = mocker.patch("game_lifecycle.confirm_or_cancel_task.update_game_status")
+    mock_cancel = mocker.patch("game_lifecycle.confirm_or_cancel_task.send_cancellation")
+    mock_freeze = mocker.patch("game_lifecycle.confirm_or_cancel_task.freeze_game_schedule")
+    mock_confirm = mocker.patch(
+        "game_lifecycle.confirm_or_cancel_task.send_final_confirmation_with_duration"
+    )
+
+    result = confirm_or_cancel_handler({"game_date": "2026-07-07"}, None)
+
+    assert result["game_open"] is True
+    mock_update.assert_not_called()
+    mock_cancel.assert_not_called()
+    mock_freeze.assert_called_once_with("2026-07-07", "6:00 PM", 2)
+    sent = {c.args[0]: c.kwargs.get("respondent_status") for c in mock_confirm.call_args_list}
+    assert sent == {"yes@e.com": None, "no@e.com": "NO", "maybe@e.com": "MAYBE"}
+
+
+@pytest.mark.unit
+def test_confirm_or_cancel_returns_finalize_at_from_confirmed_slot(mocker):
+    """Finalize waits on the confirmed slot's real end, not the creation-time maximum."""
+    mocker.patch(
+        "game_lifecycle.confirm_or_cancel_task.get_game_status",
+        return_value={"status": "OPEN", "policy": _TIERED_POLICY},
+    )
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.get_roster", return_value=_roster_with_yes(6))
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.get_pending_players", return_value=[])
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.freeze_game_schedule")
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.send_final_confirmation_with_duration")
+
+    result = confirm_or_cancel_handler({"game_date": "2026-07-07"}, None)
+
+    # Short tier: 11:00 AM for 1 hour.
+    assert result["finalize_at"] == "2026-07-07T12:00:00+00:00"
+
+
+@pytest.mark.unit
+def test_confirm_or_cancel_normal_game_confirms_only_yes_players(mocker):
+    """Without the admin flag, NO and MAYBE players still get no confirmation."""
+    mocker.patch(
+        "game_lifecycle.confirm_or_cancel_task.get_game_status",
+        return_value={"status": "OPEN", "policy": {**_ADMIN_SLOT_POLICY, "minPlayers": 1}},
+    )
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.get_roster", return_value=_mixed_roster())
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.get_pending_players", return_value=[])
+    mocker.patch("game_lifecycle.confirm_or_cancel_task.freeze_game_schedule")
+    mock_confirm = mocker.patch(
+        "game_lifecycle.confirm_or_cancel_task.send_final_confirmation_with_duration"
+    )
+
+    confirm_or_cancel_handler({"game_date": "2026-07-07"}, None)
+
+    assert [c.args[0] for c in mock_confirm.call_args_list] == ["yes@e.com"]
+
+
 @pytest.mark.unit
 def test_confirm_or_cancel_skips_when_game_already_cancelled(mocker):
     mocker.patch(

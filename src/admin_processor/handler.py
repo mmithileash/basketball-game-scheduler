@@ -8,7 +8,12 @@ import boto3
 
 from common.bedrock_client import parse_admin_email
 from common.config import load_config
-from common.date_utils import game_start, sfn_timestamps_for_game, week_start_for_date
+from common.date_utils import (
+    game_start,
+    parse_start_time,
+    sfn_timestamps_for_game,
+    week_start_for_date,
+)
 from common.policy import default_policy, fixed_policy
 from common.dynamo import (
     add_player,
@@ -20,6 +25,7 @@ from common.dynamo import (
     is_admin,
     pre_cancel_game,
     reactivate_player,
+    set_admin_confirmed_slot,
     set_week_no_game,
     update_game_status,
 )
@@ -367,6 +373,9 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 f"The game on {game_date} is already {existing.get('status')}. No changes made.",
             )
 
+    elif intent == "CONFIRM_GAME_SLOT":
+        return _confirm_game_slot(parsed, sender_email, subject)
+
     elif intent in ("ADD_PLAYER", "ADD_ADMIN"):
         player_email = parsed.get("email")
         player_name = parsed.get("name")
@@ -445,6 +454,104 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         )
 
     return {"statusCode": 200, "body": {"intent": intent}}
+
+
+def _whole_hours(value: Any) -> int | None:
+    """Coerce an LLM-reported duration to a positive whole number of hours, else None."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number <= 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
+def _confirm_game_slot(parsed: dict[str, Any], sender_email: str, subject: str) -> dict[str, Any]:
+    """Lock an open game to an admin-chosen start time and duration, regardless of turnout.
+
+    The admin's call overrides the tier window and minPlayers: the slot is written
+    as a fixed policy plus an adminConfirmed flag, and the confirm step (still at
+    the unchanged confirmAt) honours both. Only system-level checks remain: the
+    game must be OPEN, confirmAt must not have passed, and the slot must be
+    complete and parseable. Repeating the command before confirmAt overwrites.
+    """
+    def given(key: str) -> Any:
+        # The prompt schema quotes its placeholders, so the model may echo "null".
+        value = parsed.get(key)
+        return None if value in (None, "", "null") else value
+
+    game_date = given("game_date")
+    start_time = given("start_time")
+    raw_duration = given("duration_hours")
+    duration_hours = _whole_hours(raw_duration)
+
+    def reply(body: str, status: str) -> dict[str, Any]:
+        send_email(sender_email, f"Re: {subject}", body)
+        return {"statusCode": 200, "body": status}
+
+    if not game_date or not start_time or raw_duration is None:
+        return reply(
+            "Please say which game, the start time and the number of hours, "
+            "e.g. 'Confirm the 2026-07-11 game for 2 hours starting at 6:00 PM'.",
+            "Incomplete slot",
+        )
+    if duration_hours is None:
+        return reply(
+            f"The duration must be a whole number of hours; I got "
+            f"'{raw_duration}'. No changes made.",
+            "Invalid duration",
+        )
+    try:
+        parse_start_time(start_time)
+    except ValueError:
+        return reply(
+            f"I couldn't understand the start time '{start_time}'. "
+            f"Please restate it, e.g. '6:00 PM'. No changes made.",
+            "Invalid start time",
+        )
+
+    game = get_game_status(game_date)
+    if game is None:
+        return reply(f"There is no game scheduled on {game_date}. No changes made.", "No game")
+    if game.get("status") != "OPEN":
+        return reply(
+            f"The game on {game_date} is already {game.get('status')}. No changes made.",
+            "Game not open",
+        )
+    # confirmedStartTime catches a frozen game even when confirmAt is absent (legacy rows).
+    confirm_at = game.get("confirmAt")
+    if game.get("confirmedStartTime") or (
+        confirm_at and _now() >= datetime.fromisoformat(confirm_at)
+    ):
+        return reply(
+            f"The game on {game_date} has already been confirmed, so its slot "
+            f"can no longer be changed.",
+            "Past confirmAt",
+        )
+
+    current = game["policy"]
+    policy = fixed_policy(
+        start_time,
+        duration_hours,
+        threshold=int(current["threshold"]),
+        min_players=int(current["minPlayers"]),
+    )
+    if not set_admin_confirmed_slot(game_date, policy):
+        return reply(
+            f"The game on {game_date} was confirmed or cancelled while your request was "
+            f"being processed. No changes made.",
+            "Lost race to confirm step",
+        )
+
+    hours = "1 hour" if duration_hours == 1 else f"{duration_hours} hours"
+    logger.info(f"Admin-confirmed slot for {game_date}: {start_time} for {hours}")
+    return reply(
+        f"Done. The game on {game_date} is confirmed for {start_time}, {hours}, "
+        f"regardless of turnout. The confirmation email goes out at the usual RSVP "
+        f"cutoff to everyone who responded (yes, no and maybe).",
+        "Slot confirmed",
+    )
 
 
 def _stop_game_sfn_execution(game_date: str) -> None:

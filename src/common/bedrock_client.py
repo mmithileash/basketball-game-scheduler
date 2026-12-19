@@ -192,9 +192,11 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
     """Use Bedrock Claude to parse an admin command email into a structured intent.
 
     Returns: {
-        "intent": str,  # CANCEL_GAME, SCHEDULE_GAMES, NO_GAMES_THIS_WEEK,
+        "intent": str,  # CANCEL_GAME, SCHEDULE_GAMES, NO_GAMES_THIS_WEEK, CONFIRM_GAME_SLOT,
                         # ADD_PLAYER, ADD_ADMIN, DEACTIVATE_PLAYER, REACTIVATE_PLAYER, UNKNOWN
-        "game_date": str | None,   # YYYY-MM-DD, for CANCEL_GAME
+        "game_date": str | None,   # YYYY-MM-DD, for CANCEL_GAME / CONFIRM_GAME_SLOT
+        "start_time": str | None,  # display time, for CONFIRM_GAME_SLOT
+        "duration_hours": int | None,  # for CONFIRM_GAME_SLOT
         "email": str | None,       # Target player email, for player management commands
         "name": str | None,        # Player name, for ADD_PLAYER / ADD_ADMIN
         "is_admin": bool | None,   # True for ADD_ADMIN
@@ -222,6 +224,8 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         "- SCHEDULE_GAMES: Admin wants to schedule one or more games for specific dates\n"
         "- NO_GAMES_THIS_WEEK: Admin explicitly declines to schedule any games this week\n"
         "- CANCEL_GAME: Admin wants to cancel an already-announced game\n"
+        "- CONFIRM_GAME_SLOT: Admin wants to confirm an already-scheduled game for a specific "
+        "start time and number of hours, regardless of how many players sign up\n"
         "- ADD_PLAYER: Admin wants to add a new regular player\n"
         "- ADD_ADMIN: Admin wants to add a new admin player\n"
         "- DEACTIVATE_PLAYER: Admin wants to deactivate/remove a player\n"
@@ -231,6 +235,8 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         '{{\n'
         '  "intent": "...",\n'
         '  "game_date": "YYYY-MM-DD or null",\n'
+        '  "start_time": "display time e.g. 6:00 PM, or null",\n'
+        '  "duration_hours": "integer or null",\n'
         '  "email": "player email or null",\n'
         '  "name": "player name or null",\n'
         '  "is_admin": true/false/null,\n'
@@ -252,6 +258,10 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         "For NO_GAMES_THIS_WEEK: set games to [].\n"
         "For CANCEL_GAME: set game_date to the date being cancelled (YYYY-MM-DD). "
         "If you truly cannot determine the date, set game_date to null.\n"
+        "For CONFIRM_GAME_SLOT: set game_date to the game's date (YYYY-MM-DD), 'start_time' "
+        "to a display-ready time string (e.g. '6:00 PM') and 'duration_hours' to the integer "
+        "number of hours. Report ONLY what the admin said; set any of them to null if not "
+        "mentioned. For every other intent, set start_time and duration_hours to null.\n"
         "For ADD_ADMIN: set is_admin to true.\n"
         "For ADD_PLAYER: set is_admin to false.\n"
         "For DEACTIVATE_PLAYER / REACTIVATE_PLAYER: set email to the player's email address."
@@ -295,6 +305,8 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         return {
             "intent": result.get("intent", "UNKNOWN"),
             "game_date": result.get("game_date"),
+            "start_time": result.get("start_time"),
+            "duration_hours": result.get("duration_hours"),
             "email": result.get("email"),
             "name": result.get("name"),
             "is_admin": result.get("is_admin"),
@@ -306,6 +318,8 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         return {
             "intent": "UNKNOWN",
             "game_date": None,
+            "start_time": None,
+            "duration_hours": None,
             "email": None,
             "name": None,
             "is_admin": None,
@@ -316,6 +330,8 @@ def parse_admin_email(email_body: str, sender_email: str) -> dict[str, Any]:
         return {
             "intent": "UNKNOWN",
             "game_date": None,
+            "start_time": None,
+            "duration_hours": None,
             "email": None,
             "name": None,
             "is_admin": None,

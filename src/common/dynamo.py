@@ -393,6 +393,38 @@ def freeze_game_schedule(game_date: str, start_time: str, duration_hours: int) -
     logger.info("Froze schedule for %s: %s, %dh", game_date, start_time, duration_hours)
 
 
+def set_admin_confirmed_slot(game_date: str, policy: dict[str, Any]) -> bool:
+    """Replace the game's policy with an admin-chosen fixed slot and mark it admin-confirmed.
+
+    The confirm step reads the policy live, so the slot takes effect there; the
+    adminConfirmed flag tells it to skip the minPlayers cancellation and widen the
+    confirmation audience. Repeated calls simply overwrite (last one wins).
+
+    The write is conditional on the game still being OPEN and not yet frozen by
+    the confirm step, so an admin email racing the confirm Lambda (or a cancel)
+    can't leave the policy contradicting what players were told. Returns False
+    when that condition fails and nothing was written.
+    """
+    config = _get_config()
+    table = _get_resource().Table(config.games_table)
+
+    try:
+        table.update_item(
+            Key={"pk": game_pk(game_date), "sk": "gameStatus"},
+            UpdateExpression="SET policy = :policy, adminConfirmed = :true, modifiedAt = :now",
+            ConditionExpression="#s = :open AND attribute_not_exists(confirmedStartTime)",
+            ExpressionAttributeNames={"#s": "status"},
+            ExpressionAttributeValues={
+                ":policy": policy, ":true": True, ":open": "OPEN", ":now": _now(),
+            },
+        )
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        logger.info(f"Admin-confirmed slot for {game_date} refused: game no longer open or already confirmed")
+        return False
+    logger.info(f"Set admin-confirmed slot for {game_date}: {policy['longGame']}")
+    return True
+
+
 def get_pending_players(game_date: str) -> list[dict[str, Any]]:
     """Get active players who haven't responded to the game."""
     active_players = get_active_players()
