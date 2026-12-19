@@ -31,7 +31,7 @@ stateDiagram-v2
     CheckOpenAfterConfirm --> WaitForFinalize: task_result.game_open == true
     CheckOpenAfterConfirm --> Done: else — no-go / cancelled
 
-    WaitForFinalize --> FinalizeGame: at finalize_at (game day 13:00 UTC)
+    WaitForFinalize --> FinalizeGame: at task_result.finalize_at (confirmed slot's end)
     FinalizeGame --> Done
     Done --> [*]
 
@@ -83,7 +83,8 @@ Lambda.
 `sfn_timestamps_for_game(game_date, policy, now)`. The four moments are **adaptive**, anchored
 to the game's real (earliest-tier) start and scaling between a 48h/36h/24h floor for same-week
 games and a 7d/4d/2d cap for far-out games; `confirm_at` is floored down to the top of the hour;
-`finalize_at` is the conservative maximum end across both tiers. Example (game Sat 2026-08-01
+`finalize_at` is the conservative maximum end across both tiers (kept in the input, but
+superseded at the confirm step by `task_result.finalize_at` — see step 10). Example (game Sat 2026-08-01
 10:00, admin replies Thu Jul 30 — the 48h floor):
 
 ```json
@@ -112,7 +113,11 @@ games and a 7d/4d/2d cap for far-out games; `confirm_at` is floored down to the 
   "reminder_at": "2026-07-03T09:00:00+00:00",
   "confirm_at": "2026-07-05T09:00:00+00:00",
   "finalize_at": "2026-07-07T13:00:00+00:00",
-  "task_result": { "game_date": "2026-07-07", "game_open": true }
+  "task_result": {
+    "game_date": "2026-07-07",
+    "game_open": true,
+    "finalize_at": "2026-07-07T12:00:00+00:00"
+  }
 }
 ```
 
@@ -137,7 +142,9 @@ games and a 7d/4d/2d cap for far-out games; `confirm_at` is floored down to the 
 
 **7. `WaitForConfirmOrCancel`** (Wait → `$.confirm_at`) — passthrough.
 
-**8. `ConfirmOrCancel`** (Task → `basketball-game-lifecycle-confirm-or-cancel`) — go decision, returns `{"game_date":"2026-07-07","game_open":true}`:
+**8. `ConfirmOrCancel`** (Task → `basketball-game-lifecycle-confirm-or-cancel`) — go decision, returns `{"game_date":"2026-07-07","game_open":true,"finalize_at":"2026-07-07T12:00:00+00:00"}`
+(`finalize_at` is the confirmed slot's real end — start + duration of the frozen tier, or of an
+admin-confirmed slot):
 
 ```json
 {
@@ -152,7 +159,8 @@ games and a 7d/4d/2d cap for far-out games; `confirm_at` is floored down to the 
 
 **9. `CheckOpenAfterConfirm`** (Choice) → `WaitForFinalize`.
 
-**10. `WaitForFinalize`** (Wait → `$.finalize_at`) — passthrough.
+**10. `WaitForFinalize`** (Wait → `$.task_result.finalize_at`) — waits until the confirmed slot
+has ended, so a game moved later by an admin-confirmed slot isn't finalized mid-game.
 
 **11. `FinalizeGame`** (Task → `basketball-game-lifecycle-finalize`) — returns
 `{"game_date":"2026-07-07","action":"marked_played","guests_deleted":2}`. **Final execution output:**

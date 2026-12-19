@@ -2,7 +2,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-from common.date_utils import sfn_timestamps_for_game, week_start_for_date
+from common.date_utils import game_end, sfn_timestamps_for_game, week_start_for_date
 
 
 def _dt(iso: str) -> datetime:
@@ -138,3 +138,13 @@ def test_pre_confirm_timestamps_anchor_to_earliest_tier_start():
     ts = sfn_timestamps_for_game("2026-08-01", policy, _now(2026, 7, 30, 9))  # L=48h from 09:00
     assert ts["announce_at"] == "2026-07-30T09:00:00+00:00"  # earliest-start - 48h
     assert ts["confirm_at"] == "2026-07-31T09:00:00+00:00"   # earliest-start - 24h
+
+
+@pytest.mark.unit
+def test_game_end_is_start_plus_duration():
+    assert game_end("2026-07-07", "6:00 PM", 2) == datetime(2026, 7, 7, 20, 0, tzinfo=timezone.utc)
+
+
+@pytest.mark.unit
+def test_game_end_rolls_past_midnight():
+    assert game_end("2026-07-07", "11:00 PM", 2) == datetime(2026, 7, 8, 1, 0, tzinfo=timezone.utc)

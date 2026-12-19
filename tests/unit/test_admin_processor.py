@@ -939,3 +939,175 @@ def test_confirmation_states_announce_date_and_drops_seven_days(mocker):
     body = mock_send.call_args[0][2]
     assert "2026-08-08" in body       # exact announce date
     assert "7 day" not in body.lower()  # false "7 days before" claim dropped
+
+
+def _confirm_slot_parse(game_date="2026-07-11", start_time="6:00 PM", duration_hours=2):
+    return {
+        "intent": "CONFIRM_GAME_SLOT",
+        "game_date": game_date,
+        "start_time": start_time,
+        "duration_hours": duration_hours,
+        "email": None,
+        "name": None,
+        "is_admin": None,
+        "games": [],
+    }
+
+
+def _open_game(confirm_at="2026-07-09T10:00:00+00:00"):
+    return {
+        "gameDate": "2026-07-11",
+        "status": "OPEN",
+        "confirmAt": confirm_at,
+        "policy": {
+            "minPlayers": 6,
+            "threshold": 8,
+            "longGame": {"startTime": "10:00 AM", "durationHours": 2},
+            "shortGame": {"startTime": "11:00 AM", "durationHours": 1},
+        },
+    }
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_locks_fixed_policy_and_acknowledges(mocker):
+    _patch_now(mocker)
+    mocker.patch("admin_processor.handler.is_admin", return_value=True)
+    mocker.patch("admin_processor.handler.parse_admin_email", return_value=_confirm_slot_parse())
+    mocker.patch("admin_processor.handler.get_game_status", return_value=_open_game())
+    mock_set = mocker.patch("admin_processor.handler.set_admin_confirmed_slot")
+    mock_send = mocker.patch("admin_processor.handler.send_email")
+    _patch_s3(mocker, "admin@example.com", "Confirm", "Confirm Saturday for 2 hours at 6pm")
+
+    result = handler(_make_s3_event("test-email-bucket", "admin/somefile"), None)
+
+    assert result["statusCode"] == 200
+    mock_set.assert_called_once()
+    game_date, policy = mock_set.call_args[0]
+    assert game_date == "2026-07-11"
+    tier = {"startTime": "6:00 PM", "durationHours": 2}
+    assert policy["longGame"] == tier
+    assert policy["shortGame"] == tier
+    assert policy["minPlayers"] == 6
+    mock_send.assert_called_once()
+    ack = mock_send.call_args[0][2]
+    assert "6:00 PM" in ack and "2 hours" in ack
+
+
+def _run_confirm_slot(mocker, parsed, game):
+    _patch_now(mocker)
+    mocker.patch("admin_processor.handler.is_admin", return_value=True)
+    mocker.patch("admin_processor.handler.parse_admin_email", return_value=parsed)
+    mocker.patch("admin_processor.handler.get_game_status", return_value=game)
+    mock_set = mocker.patch("admin_processor.handler.set_admin_confirmed_slot")
+    mock_send = mocker.patch("admin_processor.handler.send_email")
+    _patch_s3(mocker, "admin@example.com", "Confirm", "Confirm the game")
+    handler(_make_s3_event("test-email-bucket", "admin/somefile"), None)
+    mock_send.assert_called_once()
+    return mock_set, mock_send.call_args[0][2]
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_rejected_after_confirm_at(mocker):
+    # _FIXED_NOW is 2026-07-01 09:00 UTC; the cutoff has just passed.
+    mock_set, reply = _run_confirm_slot(
+        mocker, _confirm_slot_parse(), _open_game(confirm_at="2026-07-01T09:00:00+00:00")
+    )
+    mock_set.assert_not_called()
+    assert "already been confirmed" in reply
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_rejected_when_game_not_open(mocker):
+    game = {**_open_game(), "status": "CANCELLED"}
+    mock_set, reply = _run_confirm_slot(mocker, _confirm_slot_parse(), game)
+    mock_set.assert_not_called()
+    assert "CANCELLED" in reply
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_rejected_when_no_game(mocker):
+    mock_set, reply = _run_confirm_slot(mocker, _confirm_slot_parse(), None)
+    mock_set.assert_not_called()
+    assert "no game" in reply.lower()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("overrides", [
+    {"start_time": None},
+    {"duration_hours": None},
+    {"game_date": None},
+])
+def test_confirm_game_slot_rejected_when_slot_incomplete(mocker, overrides):
+    mock_set, reply = _run_confirm_slot(mocker, {**_confirm_slot_parse(), **overrides}, _open_game())
+    mock_set.assert_not_called()
+    assert "start time" in reply and "hours" in reply
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_duration", [1.5, 0, -2, "two"])
+def test_confirm_game_slot_rejects_non_whole_hour_duration(mocker, bad_duration):
+    mock_set, reply = _run_confirm_slot(
+        mocker, _confirm_slot_parse(duration_hours=bad_duration), _open_game()
+    )
+    mock_set.assert_not_called()
+    assert "whole number of hours" in reply
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_rejects_unparseable_start_time(mocker):
+    mock_set, reply = _run_confirm_slot(
+        mocker, _confirm_slot_parse(start_time="teatime"), _open_game()
+    )
+    mock_set.assert_not_called()
+    assert "teatime" in reply
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_can_be_repeated_on_already_fixed_game(mocker):
+    game = _open_game()
+    tier = {"startTime": "6:00 PM", "durationHours": 2}
+    game["policy"] = {**game["policy"], "longGame": tier, "shortGame": dict(tier)}
+    game["adminConfirmed"] = True
+
+    mock_set, _ = _run_confirm_slot(
+        mocker, _confirm_slot_parse(start_time="9:00 AM", duration_hours=1), game
+    )
+
+    _, policy = mock_set.call_args[0]
+    assert policy["longGame"] == {"startTime": "9:00 AM", "durationHours": 1}
+    assert policy["shortGame"] == {"startTime": "9:00 AM", "durationHours": 1}
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_rejected_when_already_frozen_without_confirm_at(mocker):
+    """A legacy game with no confirmAt is still protected once the confirm step froze it."""
+    game = {**_open_game(confirm_at=None), "confirmedStartTime": "10:00 AM"}
+    mock_set, reply = _run_confirm_slot(mocker, _confirm_slot_parse(), game)
+    mock_set.assert_not_called()
+    assert "already been confirmed" in reply
+
+
+@pytest.mark.unit
+def test_confirm_game_slot_reports_race_lost_to_confirm_step(mocker):
+    """If the conditional write loses to the confirm step, the admin is told nothing changed."""
+    _patch_now(mocker)
+    mocker.patch("admin_processor.handler.is_admin", return_value=True)
+    mocker.patch("admin_processor.handler.parse_admin_email", return_value=_confirm_slot_parse())
+    mocker.patch("admin_processor.handler.get_game_status", return_value=_open_game())
+    mocker.patch("admin_processor.handler.set_admin_confirmed_slot", return_value=False)
+    mock_send = mocker.patch("admin_processor.handler.send_email")
+    _patch_s3(mocker, "admin@example.com", "Confirm", "Confirm the game")
+
+    handler(_make_s3_event("test-email-bucket", "admin/somefile"), None)
+
+    reply = mock_send.call_args[0][2]
+    assert "Done" not in reply
+    assert "no changes made" in reply.lower()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("overrides", [{"duration_hours": "null"}, {"start_time": "null"}])
+def test_confirm_game_slot_treats_string_null_as_missing(mocker, overrides):
+    mock_set, reply = _run_confirm_slot(mocker, {**_confirm_slot_parse(), **overrides}, _open_game())
+    mock_set.assert_not_called()
+    assert "start time" in reply and "number of hours" in reply

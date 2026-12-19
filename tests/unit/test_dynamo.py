@@ -32,6 +32,7 @@ from common.dynamo import (
     pre_cancel_game,
     reactivate_player,
     remove_sponsor_guests_from_status,
+    set_admin_confirmed_slot,
     set_week_no_game,
     update_game_status,
     update_player_response,
@@ -318,6 +319,69 @@ def test_freeze_game_schedule_persists_resolved_time_and_duration(sample_game_da
     item = get_game_status(sample_game_date)
     assert item["confirmedStartTime"] == "10:00 AM"
     assert item["confirmedDurationHours"] == 2
+
+
+@pytest.mark.unit
+@mock_aws
+def test_set_admin_confirmed_slot_replaces_policy_and_marks_confirmed(sample_game_date):
+    """An admin-confirmed slot overwrites the policy and flags the game as admin-confirmed."""
+    _reset_dynamo_caches()
+    _create_tables()
+
+    create_game(sample_game_date)
+    fixed = {
+        "minPlayers": 6,
+        "threshold": 8,
+        "longGame": {"startTime": "6:00 PM", "durationHours": 2},
+        "shortGame": {"startTime": "6:00 PM", "durationHours": 2},
+    }
+    assert set_admin_confirmed_slot(sample_game_date, fixed) is True
+
+    item = get_game_status(sample_game_date)
+    assert item["policy"] == fixed
+    assert item["adminConfirmed"] is True
+    assert item["status"] == "OPEN"
+
+
+@pytest.mark.unit
+@mock_aws
+def test_set_admin_confirmed_slot_refuses_game_already_confirmed(sample_game_date):
+    """The write is conditional: a game frozen by the confirm step is never overwritten."""
+    _reset_dynamo_caches()
+    _create_tables()
+
+    create_game(sample_game_date)
+    freeze_game_schedule(sample_game_date, "10:00 AM", 2)
+    before = get_game_status(sample_game_date)["policy"]
+    fixed = {
+        "minPlayers": 6,
+        "threshold": 8,
+        "longGame": {"startTime": "6:00 PM", "durationHours": 2},
+        "shortGame": {"startTime": "6:00 PM", "durationHours": 2},
+    }
+
+    assert set_admin_confirmed_slot(sample_game_date, fixed) is False
+    item = get_game_status(sample_game_date)
+    assert item["policy"] == before
+    assert "adminConfirmed" not in item
+
+
+@pytest.mark.unit
+@mock_aws
+def test_set_admin_confirmed_slot_refuses_cancelled_game(sample_game_date):
+    _reset_dynamo_caches()
+    _create_tables()
+
+    create_game(sample_game_date)
+    update_game_status(sample_game_date, "CANCELLED")
+    fixed = {
+        "minPlayers": 6,
+        "threshold": 8,
+        "longGame": {"startTime": "6:00 PM", "durationHours": 2},
+        "shortGame": {"startTime": "6:00 PM", "durationHours": 2},
+    }
+
+    assert set_admin_confirmed_slot(sample_game_date, fixed) is False
 
 
 @pytest.mark.unit

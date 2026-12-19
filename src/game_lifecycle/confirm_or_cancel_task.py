@@ -1,6 +1,7 @@
 import logging
 from typing import Any
 
+from common.date_utils import game_end
 from common.dynamo import (
     freeze_game_schedule,
     get_game_status,
@@ -42,10 +43,13 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     location = game.get("location")
     hourly_rate = game.get("hourlyRate")
     min_players = int(policy["minPlayers"])
+    # An admin-confirmed slot is the admin's commitment: it goes ahead whatever
+    # the turnout, and everyone who responded (not just YES) hears it's on.
+    admin_confirmed = bool(game.get("adminConfirmed"))
     roster = get_roster(game_date)
     confirmed_count = _count_confirmed(roster)
 
-    if confirmed_count < min_players:
+    if confirmed_count < min_players and not admin_confirmed:
         update_game_status(game_date, "CANCELLED")
 
         all_emails: set[str] = set()
@@ -75,15 +79,19 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     duration_hours = tier["durationHours"]
     freeze_game_schedule(game_date, start_time, duration_hours)
 
-    yes_players = roster.get("YES", {}).get("players", {})
-    for player_email in yes_players:
-        try:
-            send_final_confirmation_with_duration(
-                player_email, game_date, roster, start_time, duration_hours,
-                location=location, hourly_rate=hourly_rate, confirmed_count=confirmed_count,
-            )
-        except Exception:
-            logger.error(f"Failed to send confirmation to {player_email}", exc_info=True)
+    # YES players always get the confirmation; an admin-confirmed game also tells
+    # NO and MAYBE respondents (with an invite line) that it's going ahead.
+    statuses = ["YES", "NO", "MAYBE"] if admin_confirmed else ["YES"]
+    for status in statuses:
+        for player_email in roster.get(status, {}).get("players", {}):
+            try:
+                send_final_confirmation_with_duration(
+                    player_email, game_date, roster, start_time, duration_hours,
+                    location=location, hourly_rate=hourly_rate, confirmed_count=confirmed_count,
+                    respondent_status=None if status == "YES" else status,
+                )
+            except Exception:
+                logger.error(f"Failed to send confirmation to {player_email}", exc_info=True)
 
     for guest_email in _guest_contact_emails(roster, ["YES"]):
         try:
@@ -95,4 +103,7 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             logger.error(f"Failed to send confirmation to guest {guest_email}", exc_info=True)
 
     logger.info(f"Confirmed game {game_date}: {confirmed_count} confirmed, {start_time} for {duration_hours}h")
-    return {"game_date": game_date, "game_open": True}
+    # Finalize waits on this (not the creation-time maximum), so a game whose
+    # confirmed slot ends later than its original tiers isn't closed mid-game.
+    finalize_at = game_end(game_date, start_time, duration_hours).isoformat()
+    return {"game_date": game_date, "game_open": True, "finalize_at": finalize_at}
