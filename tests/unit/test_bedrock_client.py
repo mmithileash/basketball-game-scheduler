@@ -180,6 +180,37 @@ def test_parse_unclear_intent_passthrough(mocker, empty_roster):
 
 
 @pytest.mark.unit
+def test_parse_multiple_intent_passthrough(mocker, empty_roster):
+    """Model returns MULTIPLE for an email asking for more than one thing → passed through."""
+    mock_client = mocker.MagicMock()
+    mock_client.invoke_model.return_value = _make_bedrock_response("MULTIPLE")
+    mocker.patch("common.bedrock_client._get_bedrock_client", return_value=mock_client)
+
+    result = parse_player_email("I'm in, who else is coming?", "player@example.com", empty_roster)
+
+    assert result["intent"] == "MULTIPLE"
+
+
+@pytest.mark.unit
+def test_player_prompt_defines_multiple_intent(mocker, empty_roster):
+    """The system prompt offers MULTIPLE, says the guest-combining intents are each a
+    single intent, and ignores side remarks that aren't listed intents."""
+    mock_client = mocker.MagicMock()
+    mock_client.invoke_model.return_value = _make_bedrock_response("JOIN")
+    mocker.patch("common.bedrock_client._get_bedrock_client", return_value=mock_client)
+
+    parse_player_email("I'm in!", "player@example.com", empty_roster)
+
+    request_body = json.loads(mock_client.invoke_model.call_args.kwargs["body"])
+    system_prompt = request_body["system"]
+    assert "- MULTIPLE:" in system_prompt
+    assert "each count as a single intent" in system_prompt
+    for combined in ("BRING_GUESTS", "UPDATE_GUESTS", "GUEST_CONFIRM", "GUEST_DECLINE"):
+        assert combined in system_prompt.split("- MULTIPLE:")[1].split("\n\n")[0]
+    assert "Only requests that match one of the intents above count" in system_prompt
+
+
+@pytest.mark.unit
 def test_parse_missing_intent_defaults_to_unclear(mocker, empty_roster):
     """A response object with no 'intent' field resolves to UNCLEAR, never MAYBE."""
     mock_client = mocker.MagicMock()

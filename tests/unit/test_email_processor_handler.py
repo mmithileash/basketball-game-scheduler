@@ -479,6 +479,53 @@ def test_handler_unclear_leaves_roster_untouched_and_notifies_admin(mocker):
 
 
 @pytest.mark.unit
+def test_handler_multiple_intents_rejected_without_roster_change(mocker):
+    """MULTIPLE: no roster write, player is asked to send one request per email,
+    no roster summary, and admins are not notified."""
+    _patch_s3(mocker, "bob@example.com", "Re: Basketball Game", "I'm in, who else is coming?")
+    mocker.patch("email_processor.handler.get_sender_role", return_value="player")
+    mocker.patch(
+        "email_processor.handler.get_open_games",
+        return_value=[{"gameDate": "2026-07-07", "status": "OPEN"}],
+    )
+    mocker.patch(
+        "email_processor.handler.get_roster",
+        return_value={"YES": {"players": {}, "guests": []}, "NO": {"players": {}, "guests": []}, "MAYBE": {"players": {}, "guests": []}},
+    )
+    mocker.patch(
+        "email_processor.handler.parse_player_email",
+        return_value={
+            "intent": "MULTIPLE",
+            "guests": [],
+            "confirmed_guest_names": [],
+            "query_target": None,
+            "reply_draft": "You're in!",  # must NOT be trusted
+        },
+    )
+    mock_update = mocker.patch("email_processor.handler.update_player_response")
+    mock_admins = mocker.patch("email_processor.handler.get_active_admins")
+    mock_notify = mocker.patch("email_processor.handler.send_admin_unclear_notification")
+    mock_send = mocker.patch("email_processor.handler.send_email")
+
+    result = handler(_make_s3_event(), None)
+
+    assert result["statusCode"] == 200
+    assert result["body"]["intent"] == "MULTIPLE"
+    mock_update.assert_not_called()
+    mock_send.assert_called_once()
+    to, subject, body = mock_send.call_args[0]
+    assert to == "bob@example.com"
+    assert subject == "Re: Re: Basketball Game"
+    assert "more than one thing" in body
+    assert "haven't made any changes" in body
+    assert "one request per email" in body
+    assert "Current Responses" not in body
+    assert "unclear" not in body.lower() and "unknown" not in body.lower()
+    mock_admins.assert_not_called()
+    mock_notify.assert_not_called()
+
+
+@pytest.mark.unit
 def test_handler_cancelled_game_response(mocker):
     """Player replies (via subject marker) to a now-CANCELLED game with a
     JOIN-style message: handler must reply with the cancellation message,
@@ -1041,6 +1088,41 @@ def test_handler_guest_join_rejected(mocker):
     mock_update.assert_not_called()
     body = mock_send.call_args[0][2]
     assert "only cancel" in body.lower() or "as a guest" in body.lower()
+
+
+@pytest.mark.unit
+def test_handler_guest_multiple_intents_rejected(mocker):
+    """Guest MULTIPLE: no cancellation, no sponsor notification, and the guest is
+    asked to send one request per email instead of the guest-restriction message."""
+    _patch_s3(mocker, "john@example.com", "Re: Basketball Game", "I can't make it, who else is going?")
+    mocker.patch("email_processor.handler.get_sender_role", return_value="guest")
+    mocker.patch(
+        "email_processor.handler.get_open_games",
+        return_value=[{"gameDate": "2026-04-19", "status": "OPEN"}],
+    )
+    mocker.patch("email_processor.handler.get_roster", return_value={
+        "YES": {"players": {}, "guests": []},
+        "NO": {"players": {}, "guests": []},
+        "MAYBE": {"players": {}, "guests": []},
+    })
+    mocker.patch("email_processor.handler.parse_player_email", return_value={
+        "intent": "MULTIPLE", "reply_draft": "Sorry to hear that!",
+        "guests": [], "confirmed_guest_names": [], "query_target": None,
+    })
+    mock_remove = mocker.patch("email_processor.handler.remove_guest_from_status")
+    mock_sponsor = mocker.patch("email_processor.handler.send_guest_cancelled_sponsor_notification")
+    mock_send = mocker.patch("email_processor.handler.send_email")
+
+    result = handler(_make_s3_event(), None)
+
+    assert result["statusCode"] == 200
+    assert result["body"]["intent"] == "MULTIPLE"
+    mock_remove.assert_not_called()
+    mock_sponsor.assert_not_called()
+    mock_send.assert_called_once()
+    body = mock_send.call_args[0][2]
+    assert "one request per email" in body
+    assert "as a guest" not in body.lower()
 
 
 # ---------------------------------------------------------------------------
