@@ -17,7 +17,7 @@ Natural language understanding is provided by AWS Bedrock (Claude Haiku) in eu-w
 | **Email — Outbound** | SES | Sends weekly prompts, tentative announcements, reminders, confirmations/cancellations, and NLU-generated replies |
 | **Email — Inbound** | SES Receipt Rule Set | Catches admin and player replies via MX record and stores them in S3 |
 | **Raw Email Store** | S3 | Stores the full raw email (headers + body) for each inbound admin/player message |
-| **State Store** | DynamoDB | Two tables: `Players` (profiles by email) and `Games` (game status, per-game RSVPs, and weekly counters) — no GSIs needed |
+| **State Store** | DynamoDB | Two tables: `Players` (profiles, guests, and per-sender weekly rate-limit counters, by email) and `Games` (game status, per-game RSVPs, and no-game week decisions) — no GSIs needed |
 | **NLU Engine** | Bedrock (Claude Haiku) | Parses admin scheduling commands and player intent from free-text emails, drafts contextual replies |
 | **DNS** | Route 53 | Hosts the domain and MX record that routes inbound email to SES |
 
@@ -73,8 +73,9 @@ Admin status is stored as an `isAdmin` flag on a player's record in DynamoDB. Th
 | `SCHEDULE_GAMES` | Classify each game's policy (default two-tier / fixed / ambiguous) and resolve its venue and per-hour cost; any ambiguous/incomplete/invalid game (partial timing, partial venue, or a negative/unparseable cost) holds the whole batch. For each valid game: `create_game(date, policy, location=…, confirm_at=…, hourly_rate=…)` + start SFN execution `game-{date}` (skips if it already exists) |
 | `NO_GAMES_THIS_WEEK` | `set_week_no_game(weekStart, "admin_declined")` + broadcast "no game this week" to all active players |
 | `CANCEL_GAME` (no existing record) | `pre_cancel_game(date)` — writes a CANCELLED `gameStatus` item directly (advance cancellation, no game was ever scheduled) |
-| `CANCEL_GAME` (game is `OPEN`) | `update_game_status(date, "CANCELLED")` + stops the game's SFN execution (`StopExecution`, no-op if already finished) + broadcasts cancellation to YES/MAYBE players and their contactable guests |
+| `CANCEL_GAME` (game is `OPEN`) | `update_game_status(date, "CANCELLED")` + stops the game's SFN execution (`StopExecution`, no-op if already finished) + broadcasts cancellation to YES/MAYBE players and their contactable guests. If the admin stated a reason ("Cancel Saturday, the gym is closed"), Bedrock extracts it as `reason` (never invented) and the broadcast carries a `Reason:` line; the admin's reply echoes it |
 | `CANCEL_GAME` (already cancelled/played) | Replies with current status; no action taken |
+| `CONFIRM_GAME_SLOT` | Locks an `OPEN` game to an admin-chosen `start_time` + whole-hour `duration_hours` regardless of turnout — see §3.1 |
 | `ADD_PLAYER` | `add_player(email, name)` — fails with error email if player already exists |
 | `ADD_ADMIN` | `add_player(email, name, is_admin=True)` |
 | `DEACTIVATE_PLAYER` | Atomically removes `active=true` record and writes `active=false` record |
@@ -82,6 +83,16 @@ Admin status is stored as an `isAdmin` flag on a player's record in DynamoDB. Th
 | `UNKNOWN` | Replies with help text listing available commands |
 
 7. Lambda **emails the admin** a confirmation (or error) reply
+
+### 3.1 `CONFIRM_GAME_SLOT` — admin slot override
+
+"Confirm Saturday's game for 2 hours starting at 6 PM" commits the game to that slot whatever the turnout. Bedrock reports `game_date`, `start_time`, and `duration_hours` (only what the admin said; anything missing is `null`). `_confirm_game_slot` then applies only system-level checks, each replying with "No changes made" on failure:
+
+- the slot is complete (date, start time, and duration all present), the duration is a positive whole number of hours, and the start time parses
+- the game exists and is `OPEN`
+- the confirm step hasn't run yet: `now < confirmAt` and no `confirmedStartTime` is frozen
+
+On success it overwrites the record's `policy` with a **fixed** policy for that slot (keeping the game's `threshold`/`minPlayers`) and sets `adminConfirmed: true` via `set_admin_confirmed_slot`. That write is conditional on `status = OPEN AND attribute_not_exists(confirmedStartTime)`, so an admin email racing the confirm Lambda (or a cancel) can't leave the policy contradicting what players were told. The command is repeatable before `confirmAt` (last one wins), and no player email is sent at override time. The announcement, reminder, and `confirmAt` are unchanged; at the cutoff the confirm step skips the `minPlayers` cancellation for an admin-confirmed game and sends the usual confirmation for the admin's slot.
 
 ### SES rule ordering
 
@@ -106,17 +117,17 @@ WaitForReminder (reminder_at: 36h..4d before start)
   -> SendReminder -> CheckOpenAfterReminder -> [Done | WaitForConfirmOrCancel]
 WaitForConfirmOrCancel (confirm_at: 24h..2d before start, floored down to the hour)
   -> ConfirmOrCancel -> CheckOpenAfterConfirm -> [Done | WaitForFinalize]
-WaitForFinalize (finalize_at: the conservative max end across both tiers)
+WaitForFinalize (task_result.finalize_at: the confirmed slot's real end, returned by ConfirmOrCancel)
   -> FinalizeGame -> Done
 ```
 
-The four timestamps (`announce_at`, `reminder_at`, `confirm_at`, `finalize_at`) are **adaptive**, computed once by `sfn_timestamps_for_game(game_date, policy, now)` and passed as the execution input by `admin_processor` when the game is created. Announce/reminder/confirm are anchored to the game's earliest-tier start and slide between a compressed floor (48h/36h/24h — same-week games) and an ideal cap (7d/4d/2d — far-out games) on a single lead-time parameter; the RSVP window and the confirm-notice-before-start are each always ≥24h. `confirm_at` is floored **down** to the whole hour (so the deadline shown to players is never later than the real roster freeze) and snapshotted onto the record as `confirmAt`. `finalize_at` is the maximum end across both tiers, so evening/past-midnight games aren't closed before they finish. A game under a week out announces effectively at creation (its first `Wait` elapses immediately).
+The four timestamps (`announce_at`, `reminder_at`, `confirm_at`, `finalize_at`) are **adaptive**, computed once by `sfn_timestamps_for_game(game_date, policy, now)` and passed as the execution input by `admin_processor` when the game is created. Announce/reminder/confirm are anchored to the game's earliest-tier start and slide between a compressed floor (48h/36h/24h — same-week games) and an ideal cap (7d/4d/2d — far-out games) on a single lead-time parameter; the RSVP window and the confirm-notice-before-start are each always ≥24h. `confirm_at` is floored **down** to the whole hour (so the deadline shown to players is never later than the real roster freeze) and snapshotted onto the record as `confirmAt`. The creation-time `finalize_at` is the maximum end across both tiers; it stays in the execution input (for executions started under the previous definition) but is **superseded at the confirm step**: `WaitForFinalize` reads `$.task_result.finalize_at`, which `confirm_or_cancel_task` returns as the confirmed slot's real end (`game_end(date, start, duration)`, rolling past midnight). This matters because an admin-confirmed slot (§3.1) may end later than either original tier, and a short-tier game ends earlier. A game under a week out announces effectively at creation (its first `Wait` elapses immediately).
 
 #### Worked example — how the lifecycle adapts to reply time
 
 The same game (**Sat 2026-08-01, 10:00, 2h**, all times UTC) scheduled at different lead times `L`. The lead-time parameter is `t = clamp((L − 48h) / (7d − 48h), 0, 1)`; announce/reminder/confirm slide from their floor (`t=0`) to their cap (`t=1`). The last row shows a future-week game (scheduled the same Monday but two weeks out), which saturates at `t=1` and gets the full 7d/4d/2d spacing.
 
-| Admin replies | `L` | `t` | announce_at | reminder_at | confirm_at (floored) | finalize_at |
+| Admin replies | `L` | `t` | announce_at | reminder_at | confirm_at (floored) | finalize_at (creation-time max) |
 |---|---|---|---|---|---|---|
 | Thu Jul 30, 10:00 (48h floor) | 48h | 0.0 | Thu Jul 30, 10:00 (at creation) | Thu Jul 30, 22:00 | Fri Jul 31, 10:00 | Sat Aug 1, 12:00 |
 | Wed Jul 29, 10:00 | 72h | 0.2 | Wed Jul 29, 10:00 (at creation) | Thu Jul 30, 10:00 | Fri Jul 31, 05:00 | Sat Aug 1, 12:00 |
@@ -136,15 +147,16 @@ If the game is `OPEN`, counts confirmed players+guests via `get_roster`. If belo
 
 ### Stage 3 — `confirm_or_cancel_task` (at `confirm_at`)
 
-The go/no-go decision point. If confirmed count is below the policy's `minPlayers`:
+The go/no-go decision point. If confirmed count is below the policy's `minPlayers` **and the game is not `adminConfirmed`** (an admin-confirmed slot goes ahead whatever the turnout):
 - Marks the game `CANCELLED`
 - Emails everyone who responded (YES/NO/MAYBE) plus all pending players, plus any YES/MAYBE guests with their own contact email
 
 Otherwise:
 - Resolves the turnout tier via `resolve_tier(policy, confirmed_count)` (long tier at/above the policy's `threshold`, short tier below) and **freezes** both the start time and duration onto the game record as `confirmedStartTime` / `confirmedDurationHours`, so the time players are told can never be contradicted by later roster changes
-- Emails the final confirmation (with the frozen start time, duration, and roster) to all YES players and YES guests with a contact email — now that the tier and duration are frozen, the cost is shown as a full total with its breakdown and confirmed count (`€90 total (2 hours × €45/hr, 12 confirmed players)`; a €0 game reads `Free`)
+- Emails the final confirmation (with the frozen start time, duration, and roster) to every player who responded — YES, NO, and MAYBE — and to YES guests with a contact email. NO and MAYBE players get an extra line inviting them to reply "I'm in" if their plans change. Now that the tier and duration are frozen, the cost is shown (to players and guests alike) as a full total with its breakdown and confirmed count (`€90 total (2 hours × €45/hr, 12 confirmed players)`; a €0 game reads `Free`)
+- Returns `finalize_at` = the confirmed slot's real end, which `WaitForFinalize` waits on
 
-### Stage 4 — `finalize_task` (at `finalize_at`, after the game's actual end)
+### Stage 4 — `finalize_task` (at `task_result.finalize_at`, the confirmed slot's real end)
 
 If the game is still `OPEN`, marks it `PLAYED` and deletes all guest entries (from YES/NO/MAYBE rosters) from the Players table. Guest cleanup is best-effort — a failure here is logged and does not prevent the game from being marked `PLAYED`. No-ops if the game is `CANCELLED`/`PLAYED`/missing.
 
@@ -161,7 +173,8 @@ An admin `CANCEL_GAME` both calls `StopExecution` on the SFN execution **and** s
 1. **Player replies** to an announcement/reminder/confirmation email thread
 2. **SES Inbound Rule Set** matches the catch-all `To:` address and stores the raw email in S3
 3. **S3 Event Notification** triggers Lambda `email_processor`
-4. Lambda checks `get_sender_role(sender_email)`:
+4. If the subject is exactly `UNSUBSCRIBE`, an active player is deactivated, gets a confirmation, and active admins are told how to reactivate them; processing stops
+5. Lambda checks `get_sender_role(sender_email)`:
 
    | Role | Criteria | Allowed intents |
    |---|---|---|
@@ -169,20 +182,21 @@ An admin `CANCEL_GAME` both calls `StopExecution` on the SFN execution **and** s
    | `guest` | `active = "guest#active"` in Players table (has own contact email) | `DECLINE`, `QUERY_ROSTER`, `QUERY_PLAYER` only |
    | `unknown` | Not found (incl. deactivated players) | None — rejection email sent immediately, no Bedrock call |
 
-5. Lambda **resolves which game the reply is about** via `_resolve_game_date` (see §5.1 — needed because multiple games can be open at once)
-6. Lambda **fetches the roster** for that game date and **calls Bedrock** (`parse_player_email`) with the email body and roster context
-7. **Bedrock returns** a structured response:
+6. **Rate limit** — non-admin senders are capped at 10 processed emails per week (`WEEKLY_EMAIL_LIMIT`). `increment_rate_limit_count` atomically bumps a per-sender, per-week counter (Players table, `active = ratelimit#<Monday>`, TTL `expiresAt`). The 11th email gets a one-time courtesy notice; later ones are dropped silently. This runs before game resolution, so an over-limit email costs zero Bedrock calls
+7. Lambda **resolves which game the reply is about** via `_resolve_game_date` (see §5.1 — needed because multiple games can be open at once)
+8. Lambda **fetches the roster** for that game date and **calls Bedrock** (`parse_player_email`) with the email body and roster context
+9. **Bedrock returns** a structured response:
    ```json
    {
-     "intent": "JOIN | DECLINE | MAYBE | BRING_GUESTS | UPDATE_GUESTS | QUERY_ROSTER | QUERY_PLAYER | GUEST_CONFIRM | GUEST_DECLINE",
+     "intent": "JOIN | DECLINE | MAYBE | BRING_GUESTS | UPDATE_GUESTS | QUERY_ROSTER | QUERY_PLAYER | GUEST_CONFIRM | GUEST_DECLINE | UNCLEAR | MULTIPLE",
      "guests": [{"name": "John", "contact_email": "john@example.com"}],
      "confirmed_guest_names": [],
      "query_target": null,
      "reply_draft": "You're confirmed! So far we have 8 players..."
    }
    ```
-8. Lambda **updates DynamoDB** based on the intent (see table below)
-9. Lambda **sends the reply** back to the player via SES, with the subject tagged `[Game: {gameDate}]` (see §5.1) and the current roster appended
+10. Lambda **updates DynamoDB** based on the intent (see table below)
+11. Lambda **sends the reply** back to the player via SES, with the subject tagged `[Game: {gameDate}]` (see §5.1) and the current roster appended
 
 ### 5.1 Multi-game disambiguation
 
@@ -207,14 +221,19 @@ If there are zero open games, the player is told a new game will be announced so
 | "Maybe" / "Not sure yet" | `MAYBE` | Move player to `playerStatus#MAYBE` |
 | "I'll bring John and Jane" | `BRING_GUESTS` | Move player to YES; create guest entries in Players table; add guests to `playerStatus#YES` guests array |
 | "Change to 3 guests" | `UPDATE_GUESTS` | Delete old guest Players entries and YES guests array entries; create new ones |
-| "Who's playing so far?" | `QUERY_ROSTER` | Reply with full roster — no DynamoDB update |
-| "Is Sarah coming?" | `QUERY_PLAYER` | Look up player by name/email, reply with their status — no DynamoDB update |
+| "Who's playing so far?" | `QUERY_ROSTER` | Reply with the deterministic intent summary + full roster (YES/NO/MAYBE sections with authoritative counts, colour-coded in the HTML email) — the model's `reply_draft` is dropped because it miscounts. No DynamoDB update |
+| "Is Sarah coming?" | `QUERY_PLAYER` | Resolve `query_target` against the roster (exact email/name, then guest name, then name substring) and reply with **just that person's** status (and guest count); falls back to the full roster if no match. No DynamoDB update |
 | "John is still coming" *(after cancelling)* | `GUEST_CONFIRM` | Move named guests from `playerStatus#NO` to `playerStatus#YES` guests array |
 | "Neither is coming" *(after cancelling)* | `GUEST_DECLINE` | No DynamoDB update — guests stay in `playerStatus#NO`, not counted |
+| "I'm in, who else is coming?" | `MULTIPLE` | No DynamoDB update; player asked to send one request per email. Admins are **not** notified |
+| *(can't be classified)* | `UNCLEAR` | No DynamoDB update; player asked to reply yes, no, or maybe, and active admins are flagged with the raw message |
 
-### What if the intent is unclear?
+The same query replies (and `MULTIPLE` handling) apply to guests emailing in.
 
-Bedrock will respond conversationally asking for clarification. No DynamoDB update is made — the player simply replies again and the cycle repeats.
+### What if the intent is unclear or compound?
+
+- **`UNCLEAR`** — Bedrock is told to use this rather than guess. The player gets a fixed reply asking for yes/no/maybe, and every active admin receives a heads-up (`send_admin_unclear_notification`) so a human can follow up.
+- **`MULTIPLE`** — the email asks for more than one listed intent at once, including an action plus a question. `BRING_GUESTS`, `UPDATE_GUESTS`, `GUEST_CONFIRM`, and `GUEST_DECLINE` each count as one intent ("I'm in, bringing John" is `BRING_GUESTS`), and greetings/side questions that aren't listed intents are ignored ("Yes! Same court as usual?" is `JOIN`). The roster is untouched and the player is asked to split the requests; admins aren't notified since the player knows what to do.
 
 ### 5.2 Guest Player Flow
 
@@ -265,6 +284,8 @@ All guest communication goes through the sponsoring player's email address. Gues
 | `isAdmin` | — | Boolean | `true` for admin players; absent or `false` for regular players |
 | `sponsorEmail` | — | String | Sponsor's email — guest entries only |
 | `gameDate` | — | String | Game the guest was created for — guest entries only |
+| `count` | — | Number | Emails processed this week — rate-limit entries only |
+| `expiresAt` | — | Number | Epoch seconds (week start + 8 days); DynamoDB TTL attribute — rate-limit entries only |
 
 Guest SK patterns:
 
@@ -272,6 +293,8 @@ Guest SK patterns:
 |---|---|---|
 | Guest with contact email | `<contactEmail>` | `guest#active` |
 | Guest without contact email | `<sponsorEmail>` | `guest#active#<guestName>` |
+
+Rate-limit entries use `PK = <senderEmail>, SK = ratelimit#<Monday YYYY-MM-DD>` and self-delete via TTL. Like guests, they are invisible to roster/admin scans and role resolution, which filter on `"true"` / `"guest#active"`.
 
 Guest entries are created on `BRING_GUESTS`/`UPDATE_GUESTS` and deleted by `finalize_task` after `PLAYED`. They are invisible to `get_active_players()` because that query filters on `active = "true"`.
 
@@ -293,6 +316,7 @@ Guests with `sk = "guest#active"` (own contact email as PK) are recognised as `r
 | `confirmAt` | — | String | The floored RSVP cutoff (ISO 8601) snapshotted at creation — only on `SK = gameStatus` items; the single display source read by the announce task and the guest follow-up |
 | `confirmedStartTime` | — | String | Start time frozen at the confirm step — only on `SK = gameStatus` items, set once the game is confirmed |
 | `confirmedDurationHours` | — | Number | Duration frozen at the confirm step — only on `SK = gameStatus` items, set once the game is confirmed |
+| `adminConfirmed` | — | Boolean | Set by `CONFIRM_GAME_SLOT` (which also overwrites `policy` with the admin's fixed slot) — only on `SK = gameStatus` items; makes the confirm step skip the `minPlayers` cancellation |
 | `reason` | — | String | `no_response` / `admin_declined` — only on `SK = weekStatus` items; the sole persisted fact, recording a no-game decision |
 
 **Entity-prefixed partition key.** The `pk` attribute carries a `GAME#`/`WEEK#` token so a key announces its entity type rather than a bare date pretending every row is a game. The prefix is an internal storage detail confined to `common/dynamo.py` (built via `game_pk()`/`week_pk()`, stripped on read by `strip_pk()`); every other layer — handlers, Step Functions input, the `game-{date}` execution name, and email templates — works in bare ISO dates, and read functions still expose a bare `gameDate` field.
@@ -350,7 +374,7 @@ The `guests` array is a flat list across all sponsors. `pk`+`sk` uniquely identi
 }
 ```
 
-`confirmAt` is the floored RSVP cutoff snapshotted at creation. `location` and `hourlyRate` are likewise snapshotted at creation (from config defaults unless the admin overrides them), so the game is self-describing. After the confirm step the resolved tier is frozen onto this item as `confirmedStartTime` / `confirmedDurationHours`.
+`confirmAt` is the floored RSVP cutoff snapshotted at creation. `location` and `hourlyRate` are likewise snapshotted at creation (from config defaults unless the admin overrides them), so the game is self-describing. A `CONFIRM_GAME_SLOT` before the cutoff replaces `policy` with a fixed slot and adds `adminConfirmed: true`. After the confirm step the resolved tier is frozen onto this item as `confirmedStartTime` / `confirmedDurationHours`.
 
 ### Example `weekStatus` item
 
@@ -382,6 +406,8 @@ Written only to record a no-game decision (no counter, no `adminResponded`):
 | Player changes response (YES → NO) | Games | **TransactWriteItems**: REMOVE from `playerStatus#YES.players.#email` + SET `playerStatus#NO.players.#email` |
 | Move guests on player decline | Games | Read YES guests, filter by `sponsorEmail`, write remaining back to YES, append to NO guests array |
 | Move confirmed guests (NO → YES) | Games | **TransactWriteItems**: filter NO guests by name+sponsor, write remaining to NO, append matches to YES |
+| Admin-confirm a slot | Games | UpdateItem `SET policy, adminConfirmed` on `gameStatus`, conditional on `status = OPEN AND attribute_not_exists(confirmedStartTime)` |
+| Rate-limit a sender | Players | UpdateItem `ADD count :1` on `PK = <email>, SK = ratelimit#<Monday>` with `ReturnValues = UPDATED_NEW` (atomic increment-and-read) |
 | Get pending players | Both | Get all active players from Players, diff against emails in all `playerStatus#*` players maps |
 | Clean up guests after game | Both | Read `guests` arrays from YES/NO/MAYBE; batch delete from Players by `{pk, sk}` |
 
@@ -397,7 +423,7 @@ Written only to record a no-game decision (no counter, no `adminResponded`):
 | SES Outbound | Sends weekly prompts, announcements, reminders, confirmations/cancellations, and replies |
 | SES Inbound | Receives admin and player reply emails (ordered receipt rules) |
 | S3 | Stores raw inbound emails (prefix-routed: `admin/` → admin, catch-all → players) |
-| DynamoDB (×2 tables) | Players + Games (incl. RSVPs and weekly counters) |
+| DynamoDB (×2 tables) | Players (incl. guests and rate-limit counters) + Games (incl. RSVPs and no-game week decisions) |
 | Bedrock (Claude Haiku) | NLU intent parsing for both admin commands and player replies, plus reply generation |
 | Route 53 Hosted Zone | DNS for inbound email routing |
 
@@ -418,7 +444,7 @@ All AWS resources are provisioned via **Terraform**. The configuration creates:
 
 - 8 Lambda functions with IAM roles (`weekly_scheduler`, `weekly_cutoff_checker`, `email_processor`, `admin_processor`, 4 game-lifecycle task functions sharing one deployment package)
 - 1 Step Functions state machine (`basketball-game-lifecycle`) with its execution IAM role, plus IAM policies granting `admin_processor` `states:StartExecution`/`states:StopExecution`
-- 2 DynamoDB tables (Players + Games)
+- 2 DynamoDB tables (Players + Games), with TTL on `expiresAt` for rate-limit entries
 - 1 S3 bucket with event notification
 - SES domain identity, receipt rule set, and receipt rules (admin rule + player reply rule, ordered)
 - 2 EventBridge Scheduler schedules (Monday weekly prompt + Tuesday cutoff check)
